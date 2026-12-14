@@ -1,0 +1,8 @@
+name: Modu Shelf iPhone
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ios.yml'
+permissions:
+  contents: read
