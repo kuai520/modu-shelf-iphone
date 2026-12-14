@@ -6,3 +6,413 @@ on:
       - '.github/workflows/ios.yml'
 permissions:
   contents: read
+concurrency:
+  group: shelf-ios
+  cancel-in-progress: false
+jobs:
+  ios:
+    name: Build unsigned iPhone IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: sobranie2406/modureader
+          ref: f562dbfe775d7f08d773f14e0d4193027da66b1d
+          persist-credentials: false
+      - name: Apply bookshelf changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed 's/^|//' > "$RUNNER_TEMP/shelf.patch" <<'SHELF_PATCH'
+          |diff --git a/lib/config/shared_preference_provider.dart b/lib/config/shared_preference_provider.dart
+          |index e55c3a4..7cfb881 100644
+          |--- a/lib/config/shared_preference_provider.dart
+          |+++ b/lib/config/shared_preference_provider.dart
+          |@@ -2645,6 +2645,19 @@ class Prefs extends ChangeNotifier {
+          |     return value.toDouble().clamp(80.0, 260.0);
+          |   }
+          | 
+          |+  static const _hiddenShelfKey = 'hiddenShelfControlsV1';
+          |+
+          |+  Set<String> get hiddenShelfControls {
+          |+    final raw = prefs.get(_hiddenShelfKey);
+          |+    return raw is List ? raw.whereType<String>().toSet() : <String>{};
+          |+  }
+          |+
+          |+  Future<void> saveHiddenShelfControls(Set<String> hidden) async {
+          |+    final saved = await prefs.setStringList(_hiddenShelfKey, hidden.toList()..sort());
+          |+    if (!saved) throw StateError('Could not save bookshelf layout');
+          |+    notifyListeners();
+          |+  }
+          |+
+          |   bool get bookshelfListMode => prefs.getBool('bookshelfListMode') ?? false;
+          | 
+          |   set bookshelfListMode(bool value) {
+          |diff --git a/lib/page/home_page/bookshelf_page.dart b/lib/page/home_page/bookshelf_page.dart
+          |index ddcb89b..e70ee09 100644
+          |--- a/lib/page/home_page/bookshelf_page.dart
+          |+++ b/lib/page/home_page/bookshelf_page.dart
+          |@@ -61,6 +61,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |   @override
+          |   void initState() {
+          |     super.initState();
+          |+    Prefs().addListener(_refreshControls);
+          |     unawaited(_recoverAutomaticVectorizationQueue());
+          |   }
+          | 
+          |@@ -91,8 +92,18 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |     }
+          |   }
+          | 
+          |+  late Set<String> _hidden = Prefs().hiddenShelfControls;
+          |+
+          |+  void _refreshControls() {
+          |+    final next = Prefs().hiddenShelfControls;
+          |+    if (mounted && (_hidden.length != next.length || !_hidden.containsAll(next))) {
+          |+      setState(() => _hidden = next);
+          |+    }
+          |+  }
+          |+
+          |   @override
+          |   void dispose() {
+          |+    Prefs().removeListener(_refreshControls);
+          |     _editTagController.dispose();
+          |     super.dispose();
+          |   }
+          |@@ -115,6 +126,11 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |         .where((book) => _selectedBookIds.contains(book.id))
+          |         .toList(growable: false);
+          | 
+          |+    bool show(String key) => !_hidden.contains(key);
+          |+    final hasToolbar = _selectionMode ||
+          |+        (visibleBooks.isNotEmpty && show('select')) ||
+          |+        const ['search', 'sync', 'view', 'add', 'sort'].any(show);
+          |+
+          |     void setBookSelected(Book book, bool selected) {
+          |       setState(() {
+          |         _selectionMode = true;
+          |@@ -135,6 +151,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          | 
+          |     Widget buildFilterBar() {
+          |       final statusChips = [
+          |+        if (show('finished') || statusFilter == ReadingStatusFilter.finished)
+          |         _StatusChip(
+          |           label: L10n.of(context).bookshelfFilterFinished,
+          |           selected: statusFilter == ReadingStatusFilter.finished,
+          |@@ -145,6 +162,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |             ref.read(bookListProvider.notifier).refresh();
+          |           },
+          |         ),
+          |+        if (show('reading') || statusFilter == ReadingStatusFilter.reading)
+          |         _StatusChip(
+          |           label: L10n.of(context).bookshelfFilterReading,
+          |           selected: statusFilter == ReadingStatusFilter.reading,
+          |@@ -155,6 +173,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |             ref.read(bookListProvider.notifier).refresh();
+          |           },
+          |         ),
+          |+        if (show('unstarted') || statusFilter == ReadingStatusFilter.notStarted)
+          |         _StatusChip(
+          |           label: L10n.of(context).bookshelfFilterNotStarted,
+          |           selected: statusFilter == ReadingStatusFilter.notStarted,
+          |@@ -365,6 +384,9 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |         error: (_, __) => const SizedBox.shrink(),
+          |       );
+          | 
+          |+      if (statusChips.isEmpty && !show('tags') && selectedTags.isEmpty) {
+          |+        return const SizedBox.shrink();
+          |+      }
+          |       return Container(
+          |         height: 40,
+          |         padding: const EdgeInsets.fromLTRB(12, 0, 12, 5),
+          |@@ -382,7 +404,8 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |                 ),
+          |               ),
+          |             ),
+          |-            IconButton(
+          |+            if (show('tags') || selectedTags.isNotEmpty)
+          |+              IconButton(
+          |               key: _tagButtonKey,
+          |               icon: const Icon(EvaIcons.pricetags_outline, size: 22),
+          |               tooltip: L10n.of(context).bookshelfFilterTagsTooltip,
+          |@@ -521,12 +544,13 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |     );
+          | 
+          |     PreferredSizeWidget appBar = AppBar(
+          |+      toolbarHeight: hasToolbar ? null : 0,
+          |       forceMaterialTransparency: true,
+          |       title: _selectionMode
+          |           ? Text(ModuStrings.format(
+          |               context, '已选 {count} 本', '{count} books selected',
+          |               values: {'count': selectedBooks.length}))
+          |-          : Container(
+          |+          : !show('search') ? null : Container(
+          |               height: 34,
+          |               constraints: const BoxConstraints(maxWidth: 400),
+          |               child: FilledContainer(
+          |@@ -591,7 +615,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |               ),
+          |             ]
+          |           : [
+          |-              if (visibleBooks.isNotEmpty)
+          |+              if (visibleBooks.isNotEmpty && show('select'))
+          |                 IconButton(
+          |                   tooltip: ModuStrings.text(context, '选择', 'Select'),
+          |                   icon: const Icon(Icons.checklist),
+          |@@ -602,7 +626,8 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |                     });
+          |                   },
+          |                 ),
+          |-              const SyncButton(),
+          |+              if (show('sync')) const SyncButton(),
+          |+              if (show('view'))
+          |               IconButton(
+          |                 key: const ValueKey('bookshelf-view-toggle'),
+          |                 tooltip: listMode
+          |@@ -616,6 +641,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |                   setState(() => Prefs().bookshelfListMode = !listMode);
+          |                 },
+          |               ),
+          |+              if (show('add'))
+          |               PopupMenuButton<int>(
+          |                 popUpAnimationStyle: AppMotion.style,
+          |                 icon: const Icon(Icons.add),
+          |@@ -644,6 +670,7 @@ class BookshelfPageState extends ConsumerState<BookshelfPage>
+          |                   ],
+          |                 ],
+          |               ),
+          |+              if (show('sort'))
+          |               IconButton(
+          |                   icon: const Icon(Icons.sort),
+          |                   onPressed: () {
+          |diff --git a/lib/page/settings_page/more_settings_page.dart b/lib/page/settings_page/more_settings_page.dart
+          |index d250f5e..a8412b0 100644
+          |--- a/lib/page/settings_page/more_settings_page.dart
+          |+++ b/lib/page/settings_page/more_settings_page.dart
+          |@@ -6,6 +6,7 @@ import 'package:modu_reader/l10n/modu_strings.dart';
+          | import 'package:modu_reader/page/settings_page/advanced.dart';
+          | import 'package:modu_reader/page/settings_page/ai.dart';
+          | import 'package:modu_reader/page/settings_page/appearance.dart';
+          |+import 'package:modu_reader/page/settings_page/shelf_controls.dart';
+          | import 'package:modu_reader/page/settings_page/developer/developer_options_page.dart';
+          | import 'package:modu_reader/page/settings_page/experimental.dart';
+          | import 'package:modu_reader/page/settings_page/models.dart';
+          |@@ -107,6 +108,15 @@ class _SubMoreSettingsState extends State<SubMoreSettings> {
+          |                   L10n.of(context).settingsBookshelfCover,
+          |                 ],
+          |               },
+          |+              {
+          |+                "title": ModuStrings.text(context, '书架自定义', 'Bookshelf controls'),
+          |+                "icon": Icons.tune_rounded,
+          |+                "categoryId": 'shelfControls',
+          |+                "sections": const ShelfControlsSettings(),
+          |+                "subtitles": <String>[
+          |+                  ModuStrings.text(context, '搜索框、工具栏、阅读状态和标签', 'Search, toolbar, reading status and tags'),
+          |+                ],
+          |+              },
+          |               {
+          |                 "title": L10n.of(context).settingsReading,
+          |                 "icon": Icons.book_rounded,
+          |diff --git a/lib/page/settings_page/shelf_controls.dart b/lib/page/settings_page/shelf_controls.dart
+          |new file mode 100644
+          |index 0000000..687ee88
+          |--- /dev/null
+          |+++ b/lib/page/settings_page/shelf_controls.dart
+          |@@ -0,0 +1,117 @@
+          |+import 'package:flutter/material.dart';
+          |+import 'package:modu_reader/config/shared_preference_provider.dart';
+          |+import 'package:modu_reader/l10n/modu_strings.dart';
+          |+
+          |+class ShelfControlsSettings extends StatefulWidget {
+          |+  const ShelfControlsSettings({super.key});
+          |+
+          |+  @override
+          |+  State<ShelfControlsSettings> createState() => _ShelfControlsSettingsState();
+          |+}
+          |+
+          |+class _ShelfControlsSettingsState extends State<ShelfControlsSettings> {
+          |+  static const items = [
+          |+    ('search', '搜索框', 'Search', Icons.search),
+          |+    ('select', '批量选择', 'Select books', Icons.checklist),
+          |+    ('sync', '同步按钮', 'Sync button', Icons.sync),
+          |+    ('view', '列表与网格切换', 'Switch layout', Icons.grid_view),
+          |+    ('add', '导入书籍', 'Import books', Icons.add),
+          |+    ('sort', '排序', 'Sort', Icons.sort),
+          |+    ('finished', '已读完', 'Finished', Icons.check_circle_outline),
+          |+    ('reading', '正在读', 'Reading', Icons.menu_book_outlined),
+          |+    ('unstarted', '未开始', 'Not started', Icons.book_outlined),
+          |+    ('tags', '标签按钮', 'Tags', Icons.local_offer_outlined),
+          |+  ];
+          |+
+          |+  Set<String> hidden = Prefs().hiddenShelfControls;
+          |+  bool busy = false;
+          |+  bool failed = false;
+          |+
+          |+  Future<void> save(Set<String> next) async {
+          |+    if (busy) return;
+          |+    setState(() {
+          |+      busy = true;
+          |+      failed = false;
+          |+    });
+          |+    try {
+          |+      await Prefs().saveHiddenShelfControls(next);
+          |+      hidden = next;
+          |+    } catch (_) {
+          |+      failed = true;
+          |+    } finally {
+          |+      if (mounted) setState(() => busy = false);
+          |+    }
+          |+  }
+          |+
+          |+  @override
+          |+  Widget build(BuildContext context) {
+          |+    String t(String zh, String en) => ModuStrings.text(context, zh, en);
+          |+    final theme = Theme.of(context);
+          |+    final colors = theme.colorScheme;
+          |+    Widget group(String title, int start, int end) => Column(
+          |+      crossAxisAlignment: CrossAxisAlignment.start,
+          |+      children: [
+          |+        Padding(
+          |+          padding: const EdgeInsets.fromLTRB(12, 20, 12, 8),
+          |+          child: Text(title, style: theme.textTheme.titleSmall?.copyWith(color: colors.primary)),
+          |+        ),
+          |+        Material(
+          |+          color: colors.surfaceContainerLow,
+          |+          borderRadius: BorderRadius.circular(18),
+          |+          clipBehavior: Clip.antiAlias,
+          |+          child: Column(children: [
+          |+            for (final item in items.sublist(start, end))
+          |+              SwitchListTile.adaptive(
+          |+                key: ValueKey('shelf-${item.$1}'),
+          |+                secondary: Icon(item.$4, color: colors.onSurfaceVariant),
+          |+                title: Text(t(item.$2, item.$3)),
+          |+                value: !hidden.contains(item.$1),
+          |+                onChanged: busy ? null : (visible) {
+          |+                  final next = {...hidden};
+          |+                  if (visible) {
+          |+                    next.remove(item.$1);
+          |+                  } else {
+          |+                    next.add(item.$1);
+          |+                  }
+          |+                  save(next);
+          |+                },
+          |+              ),
+          |+          ]),
+          |+        ),
+          |+      ],
+          |+    );
+          |+
+          |+    return Material(
+          |+      color: Colors.transparent,
+          |+      child: ListView(
+          |+        padding: EdgeInsets.fromLTRB(16, 12, 16, 36 + MediaQuery.paddingOf(context).bottom),
+          |+        children: [
+          |+          Text(t('开启即显示，关闭即隐藏。', 'Turn on to show a control.')),
+          |+          const SizedBox(height: 10),
+          |+          Wrap(spacing: 12, children: [
+          |+            OutlinedButton(
+          |+              key: const ValueKey('shelf-hide-all'),
+          |+              onPressed: busy ? null : () => save({for (final item in items) item.$1}),
+          |+              child: Text(t('全部隐藏', 'Hide all')),
+          |+            ),
+          |+            FilledButton.tonal(
+          |+              key: const ValueKey('shelf-show-all'),
+          |+              onPressed: busy ? null : () => save(<String>{}),
+          |+              child: Text(t('全部显示', 'Show all')),
+          |+            ),
+          |+          ]),
+          |+          if (failed) Text(t('保存失败，请重试。', 'Could not save. Try again.'),
+          |+              style: TextStyle(color: colors.error)),
+          |+          group(t('顶部工具栏', 'Top toolbar'), 0, 6),
+          |+          group(t('筛选栏', 'Filters'), 6, 10),
+          |+          Padding(
+          |+            padding: const EdgeInsets.all(12),
+          |+            child: Text(t('使用中的筛选会保留到取消为止。隐藏同步按钮不影响自动同步。',
+          |+                'Active filters remain visible until cleared. Hiding Sync leaves automatic syncing unchanged.'),
+          |+                style: theme.textTheme.bodySmall),
+          |+          ),
+          |+        ],
+          |+      ),
+          |+    );
+          |+  }
+          |+}
+          |diff --git a/test/widgets/shelf_controls_test.dart b/test/widgets/shelf_controls_test.dart
+          |new file mode 100644
+          |index 0000000..e99bcac
+          |--- /dev/null
+          |+++ b/test/widgets/shelf_controls_test.dart
+          |@@ -0,0 +1,28 @@
+          |+import 'package:flutter/material.dart';
+          |+import 'package:flutter_test/flutter_test.dart';
+          |+import 'package:modu_reader/config/shared_preference_provider.dart';
+          |+import 'package:modu_reader/page/settings_page/shelf_controls.dart';
+          |+import 'package:shared_preferences/shared_preferences.dart';
+          |+
+          |+void main() {
+          |+  testWidgets('shelf visibility is independent, persistent and reversible', (tester) async {
+          |+    SharedPreferences.setMockInitialValues({});
+          |+    await Prefs().initPrefs();
+          |+    Future<void> tap(String id) async {
+          |+      await tester.tap(find.byKey(ValueKey('shelf-$id')));
+          |+      await tester.pumpAndSettle();
+          |+    }
+          |+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ShelfControlsSettings())));
+          |+    expect(Prefs().hiddenShelfControls, isEmpty);
+          |+    await tap('search');
+          |+    expect(Prefs().hiddenShelfControls, {'search'});
+          |+    await tap('hide-all');
+          |+    expect(Prefs().hiddenShelfControls, hasLength(10));
+          |+    await tap('search');
+          |+    await Prefs().prefs.reload();
+          |+    expect(Prefs().hiddenShelfControls, hasLength(9));
+          |+    expect(Prefs().hiddenShelfControls, isNot(contains('search')));
+          |+    await tap('show-all');
+          |+    expect(Prefs().hiddenShelfControls, isEmpty);
+          |+  });
+          |+}
+          SHELF_PATCH
+          git apply --check "$RUNNER_TEMP/shelf.patch"
+          git apply "$RUNNER_TEMP/shelf.patch"
+          git diff --check
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - name: Prepare sources and Rust iOS target
+        run: |
+          rustup target add aarch64-apple-ios
+          flutter pub get
+          flutter gen-l10n
+          dart run build_runner build --delete-conflicting-outputs
+          npm ci --prefix assets/foliate-js
+          (cd assets/foliate-js && node node_modules/webpack-cli/bin/cli.js --config webpack.config.js)
+      - name: Check bookshelf settings
+        run: flutter test --no-pub test/widgets/shelf_controls_test.dart
+      - name: Build unsigned device application
+        run: flutter build ios --release --no-codesign --build-name "$(python3 scripts/release/verify_mobile.py --apple-build-name)"
+      - name: Package unsigned IPA (requires user's own signing)
+        run: |
+          set -euo pipefail
+          python3 scripts/release/package.py ios arm64
+          cp "$RUNNER_TEMP/shelf.patch" dist-release/
+          cd dist-release
+          shasum -a 256 -c *.ipa.sha256
+          unzip -tq *.ipa
+          unzip -Z1 *.ipa | grep -E '^Payload/[^/]+[.]app/Info[.]plist$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Modu-Shelf-iPhone-unsigned
+          path: |
+            dist-release/*.ipa
+            dist-release/*.sha256
+            dist-release/shelf.patch
+          if-no-files-found: error
+          retention-days: 7
